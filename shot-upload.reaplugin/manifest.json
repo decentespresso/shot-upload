@@ -2,8 +2,8 @@
   "id": "shot-upload.reaplugin",
   "author": "Decent Espresso",
   "name": "Decent shot upload",
-  "description": "Uploads your espresso shots to your Decent account at decentespresso.com and catches up eligible local shots while the machine is idle. Uses captured machine identity when available and the connected real machine for legacy shots. Off by default: enable Upload shots automatically to opt in.",
-  "version": "0.2.5",
+  "description": "Uploads your espresso shots to your Decent account at decentespresso.com and catches up eligible local shots while the machine is idle. AutoUpload covers live shots, prior and future history imported from de1app with verified captured machine identity, and legacy shots using the connected real machine. Imported de1app records without verified captured identity stay local. Off by default: enable Upload shots automatically to opt in.",
+  "version": "0.3.0",
   "apiVersion": 1,
   "permissions": [
     "log",
@@ -19,7 +19,7 @@
   "settings": {
     "AutoUpload": {
       "type": "boolean",
-      "description": "Upload shots automatically when they finish (opt-in; off by default)",
+      "description": "Upload new and historical shots from your linked machines to your Decent account, including imported shots with verified machine identity.",
       "default": false
     },
     "LengthThreshold": {
@@ -38,7 +38,7 @@
       "id": "upload",
       "type": "http",
       "data": {
-        "description": "POST to upload the latest shot now (from the currently-connected machine)"
+        "description": "POST to upload the latest shot now (manual action independent of AutoUpload; imported de1app shots still require verified captured machine identity)"
       }
     },
     {

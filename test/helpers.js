@@ -3,6 +3,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 const pluginPath = path.join(__dirname, "..", "shot-upload.reaplugin", "plugin.js");
+const IMPORT_HISTORY_KEYS = ["lastUploadedShot", "uploadedMachines", "uploadedRevisions"];
 
 function shot(
   id,
@@ -82,6 +83,7 @@ function loadPlugin({
   consentDenied = false,
   annotationStatus = 200,
   beforeProxy,
+  deferStorageReads = false,
   notificationsAvailable = true,
   notificationResults = [{ status: 'accepted' }],
   machineListResponses = [],
@@ -241,6 +243,15 @@ function loadPlugin({
     },
   });
   plugin.onLoad(settings);
+  if (!deferStorageReads) {
+    const replied = new Set();
+    for (const call of [...storageCalls]) {
+      if (call.type === "read" && IMPORT_HISTORY_KEYS.includes(call.key) && !replied.has(call.key)) {
+        replied.add(call.key);
+        plugin.onEvent({ name: "storageRead", payload: { key: call.key, value: null } });
+      }
+    }
+  }
 
   return {
     plugin,
@@ -265,6 +276,12 @@ function loadPlugin({
       fullShots.set(id, value);
       const index = shots.findIndex((item) => item.id === id);
       if (index >= 0) shots[index] = value;
+    },
+    addShot(value) {
+      fullShots.set(value.id, value);
+      const index = shots.findIndex((item) => item.id === value.id);
+      if (index >= 0) shots[index] = value;
+      else shots.push(value);
     },
     async runNextTimer() {
       while (timers.length) {
