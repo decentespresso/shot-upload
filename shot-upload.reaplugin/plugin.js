@@ -15,13 +15,20 @@
  * with the shot id after persistence), so there is no timer/`/shots/latest`
  * race, and machine identity is captured at shot start.
  *
+ * Imported de1app history (persisted de1app-<clock> IDs) is covered by the same
+ * AutoUpload switch, including shots stored before the switch was enabled and
+ * after a restart. Such records require persisted provenanceStatus "captured"
+ * and a canonical positive firmware serialNumber; they never fall back to the currently
+ * connected machine. Batch and legacy per-shot import events only wake the
+ * bounded idle reconciliation, which re-evaluates the persisted records.
+ *
  * Contract: must define createPlugin(host) returning {id, version, onLoad,
  * onUnload, onEvent}.
  */
 function createPlugin(host) {
   "use strict";
   const NS = "shot-upload.reaplugin";
-  const VERSION = "0.2.5";
+  const VERSION = "0.3.0";
   const LOCAL_API_URL = "http://localhost:8080/api/v1";
   const UPLOAD_PATH = "support/api/shot_upload"; // exact allowlisted proxy write path
   // Web view of an uploaded shot in the user's Decent account. The server returns
@@ -38,9 +45,20 @@ function createPlugin(host) {
   const RECONCILE_RETRY_MS = 60 * 1000;
   const RECONCILE_CONTINUE_MS = 30 * 1000;
   const SAFE_MACHINE_STATES = new Set(["idle", "schedIdle", "sleeping"]);
+  const IMPORT_ID_PREFIX = "de1app-";
+  const IMPORT_ID_PATTERN = /^de1app-\d+$/;
+  const IMPORT_HISTORY_KEYS = ["lastUploadedShot", "uploadedMachines", "uploadedRevisions"];
   let isUploading = false;
   let isReconciling = false;
   let pendingLiveShots = [];
+  const inFlightImportIds = new Set();
+  const pendingStartupImportEdits = new Set();
+  let pendingImportHistory = new Set(IMPORT_HISTORY_KEYS);
+  let machinesWritePending = false;
+  let revisionsWritePending = false;
+  let lastUploadedWritePending = false;
+  let lastUploadedWriteValue = null;
+  let autoUploadEpoch = 0;
   const remotelyPostedShotIds = new Set();
   const permanentlyRejectedShotIds = new Set();
   let uploadedMachinesByShotId = new Map();
@@ -240,14 +258,120 @@ function createPlugin(host) {
       ...(machine.model ? { model: String(machine.model) } : {}),
     };
   }
+  function isReservedImportId(id) {
+    return typeof id === "string" && id.startsWith(IMPORT_ID_PREFIX);
+  }
+  function isValidImportId(id) {
+    return typeof id === "string" && IMPORT_ID_PATTERN.test(id);
+  }
+  function importHistoryReady() {
+    return pendingImportHistory.size === 0;
+  }
+  function importMachine(shot) {
+    const machine = shot && shot.workflow && shot.workflow.machine;
+    if (!machine || typeof machine !== "object" || Array.isArray(machine)) return null;
+    if (machine.provenanceStatus !== "captured") return null;
+    const serial = machine.serialNumber;
+    if (typeof serial !== "string" || !/^[1-9]\d*$/.test(serial)) return null;
+    const value = Number(serial);
+    if (!Number.isInteger(value) || value < 1 || value > 2147483647 || String(value) !== serial) return null;
+    return {
+      serialNumber: serial,
+      ...(machine.firmwareVersion ? { firmwareVersion: String(machine.firmwareVersion) } : {}),
+      ...(machine.model ? { model: String(machine.model) } : {}),
+    };
+  }
+  function inspectImportIdentity(shot, replace) {
+    if (!shot || !isValidImportId(shot.id)) return { ok: false, reason: "malformed de1app import id" };
+    const machine = importMachine(shot);
+    if (!machine) return { ok: false, reason: "imported de1app shot has no verified captured machine serial" };
+    const previous = uploadedMachinesByShotId.get(shot.id);
+    if (replace) {
+      if (!previous || typeof previous.serialNumber !== "string" || !previous.serialNumber) {
+        return { ok: false, reason: "imported de1app replacement has no confirmed original serial" };
+      }
+      if (previous.serialNumber !== machine.serialNumber) {
+        return { ok: false, reason: "imported de1app shot machine serial conflicts with its previous upload" };
+      }
+    } else if (previous || wasUploaded(shot)) {
+      return { ok: false, reason: "imported de1app shot was already uploaded" };
+    }
+    return { ok: true, machine };
+  }
+  function importSummaryEligible(shot) {
+    if (!shot || !isValidImportId(shot.id) || !importHistoryReady()) return false;
+    if (extrasFor(shot).upload_skipped === "mock-device") return false;
+    const machine = importMachine(shot);
+    if (!machine) return false;
+    const previous = uploadedMachinesByShotId.get(shot.id);
+    if (previous) return previous.serialNumber === machine.serialNumber;
+    return !wasUploaded(shot);
+  }
+  function importSummaryPaused(shot) {
+    const machine = importMachine(shot);
+    return Boolean(machine && accountSerials !== null && pausedSerials.has(machine.serialNumber));
+  }
+  function importReplacementPaused(shotId) {
+    if (!isReservedImportId(shotId) || accountSerials === null) return false;
+    const previous = uploadedMachinesByShotId.get(shotId);
+    return Boolean(previous && typeof previous.serialNumber === "string" && previous.serialNumber &&
+      pausedSerials.has(previous.serialNumber));
+  }
+  async function uploadEnvelope(shot, machine) {
+    return {
+      ...shot,
+      machine: machine,
+      app: { name: "decaid", version: await getDecaidVersion(), sourceFormat: "decaid" },
+      schemaVersion: 1,
+    };
+  }
   function recordUploadedMachine(shotId, machine) {
     uploadedMachinesByShotId = new Map([...uploadedMachinesByShotId, [shotId, { ...machine }]]);
+    if (!importHistoryReady()) {
+      machinesWritePending = true;
+      return;
+    }
     try { host.storage({ type: "write", key: "uploadedMachines", data: Object.fromEntries(uploadedMachinesByShotId) }); } catch (e) {}
   }
   function recordUploadedRevision(shot) {
     if (!shot || typeof shot.updatedAt !== "string" || !shot.updatedAt) return;
     uploadedRevisionsByShotId = new Map([...uploadedRevisionsByShotId, [shot.id, shot.updatedAt]]);
+    if (!importHistoryReady()) {
+      revisionsWritePending = true;
+      return;
+    }
     try { host.storage({ type: "write", key: "uploadedRevisions", data: Object.fromEntries(uploadedRevisionsByShotId) }); } catch (e) {}
+  }
+  function recordLastUploadedShot(shotId) {
+    state.lastUploadedShot = shotId;
+    if (!importHistoryReady()) {
+      lastUploadedWritePending = true;
+      lastUploadedWriteValue = shotId;
+      return;
+    }
+    host.storage({ type: "write", key: "lastUploadedShot", data: shotId });
+  }
+  function finishImportHistoryRestore() {
+    if (machinesWritePending) {
+      machinesWritePending = false;
+      try { host.storage({ type: "write", key: "uploadedMachines", data: Object.fromEntries(uploadedMachinesByShotId) }); } catch (e) {}
+    }
+    if (revisionsWritePending) {
+      revisionsWritePending = false;
+      try { host.storage({ type: "write", key: "uploadedRevisions", data: Object.fromEntries(uploadedRevisionsByShotId) }); } catch (e) {}
+    }
+    if (lastUploadedWritePending) {
+      lastUploadedWritePending = false;
+      const value = lastUploadedWriteValue;
+      lastUploadedWriteValue = null;
+      try { host.storage({ type: "write", key: "lastUploadedShot", data: value }); } catch (e) {}
+    }
+    const edits = [...pendingStartupImportEdits];
+    pendingStartupImportEdits.clear();
+    if (state.autoUpload) scheduleReconcile(0);
+    for (const id of edits) {
+      handleShotUpdated(id).catch((e) => log(`could not replay updated shot ${id}: ${e.message}`));
+    }
   }
   async function withMachine(shot, manualRetry, replacementMachine) {
     const captured = shot && shot.workflow && shot.workflow.machine;
@@ -280,26 +404,68 @@ function createPlugin(host) {
       };
     }
     if (!machine) return null;
-    return {
-      ...shot,
-      machine: machine,
-      app: { name: "decaid", version: await getDecaidVersion(), sourceFormat: "decaid" },
-      schemaVersion: 1,
-    };
+    return uploadEnvelope(shot, machine);
   }
   // POST the shot through the authenticated Decent proxy (reuses account login).
-  async function postShot(shot, replace) {
-    await checkAccountSerial(shot.machine.serialNumber);
+  async function postShot(shot, replace, importContext) {
     const body = JSON.stringify(shot);
+    if (!importContext) await checkAccountSerial(shot.machine.serialNumber);
     let lastErr = null;
     for (let i = 0; i < RETRIES; i++) {
-      if (unloaded || ((isUploading || isReconciling) && !state.autoUpload)) {
+      if (importContext) {
+        if (unloaded) throw skipped("uploader unloaded");
+        if (importContext.automatic && (importContext.epoch !== autoUploadEpoch || !state.autoUpload)) {
+          throw skipped("automatic upload stopped");
+        }
+      } else if (unloaded || ((isUploading || isReconciling) && !state.autoUpload)) {
         throw skipped("automatic upload stopped");
       }
       if (isReconciling && !reconciliationIsSafe()) {
         throw skipped("machine is active");
       }
+      const checkGeneration = importContext ? accountGeneration : null;
       await checkAccountSerial(shot.machine.serialNumber);
+      if (importContext) {
+        const accountAfterCheck = accountGeneration;
+        // The ownership check yields; re-read persisted evidence before dispatch.
+        const fresh = await fetchLocal(`/shots/${importContext.shotId}`);
+        // Final synchronous checks immediately before host.decentProxy is called.
+        if (unloaded) throw skipped("uploader unloaded");
+        if (importContext.automatic && (importContext.epoch !== autoUploadEpoch || !state.autoUpload)) {
+          throw skipped("automatic upload stopped");
+        }
+        if (isReconciling && !reconciliationIsSafe()) {
+          throw skipped("machine is active");
+        }
+        if (checkGeneration !== accountAfterCheck || accountAfterCheck !== accountGeneration || !accountSerials) {
+          throw skipped("account changed during upload", false);
+        }
+        if (authenticationPaused) throw pauseUpload("authentication", null);
+        if (pausedSerials.has(shot.machine.serialNumber)) throw pauseUpload("unlinked_serial", shot.machine.serialNumber);
+        if (!accountSerials.has(shot.machine.serialNumber)) throw pauseUpload("unlinked_serial", shot.machine.serialNumber);
+        if (!fresh || !fresh.id) throw skipped(`shot ${importContext.shotId} not found`, true);
+        if ((isReservedImportId(importContext.shotId) || isReservedImportId(fresh.id)) &&
+            (fresh.id !== importContext.shotId || !isValidImportId(fresh.id))) {
+          throw skipped("de1app import id mismatch", replace);
+        }
+        if (!importHistoryReady()) throw skipped("import upload history is still restoring", false);
+        const identity = inspectImportIdentity(fresh, replace);
+        if (!identity.ok) {
+          const changed = skipped(identity.reason, replace);
+          changed.reconcile = true;
+          throw changed;
+        }
+        if (replace && typeof fresh.updatedAt === "string" && fresh.updatedAt &&
+            uploadedRevisionsByShotId.get(fresh.id) === fresh.updatedAt) {
+          throw skipped("imported de1app shot revision already uploaded", true);
+        }
+        if (JSON.stringify(fresh) !== importContext.snapshot) {
+          const stale = skipped("imported de1app shot changed during upload", false);
+          stale.reconcile = true;
+          throw stale;
+        }
+      }
+      if (importContext) importContext.dispatched = true;
       const generation = accountGeneration;
       try {
         const res = await host.decentProxy(UPLOAD_PATH, {
@@ -348,10 +514,24 @@ function createPlugin(host) {
     error.terminal = terminal;
     return error;
   }
-  async function uploadShot(shotId, { manualRetry = false, replace = false } = {}) {
+  function uploadShot(shotId, options = {}) {
+    if (!isReservedImportId(shotId)) return uploadShotBody(shotId, options);
+    if (inFlightImportIds.has(shotId)) {
+      return Promise.reject(skipped(`imported de1app shot ${shotId} is already uploading`, false));
+    }
+    inFlightImportIds.add(shotId);
+    return uploadShotBody(shotId, options).finally(() => { inFlightImportIds.delete(shotId); });
+  }
+  async function uploadShotBody(shotId, { manualRetry = false, replace = false, automatic = false, epoch = autoUploadEpoch } = {}) {
     await Promise.resolve();
     if (authenticationPaused) throw pauseUpload("authentication", null);
-    if (pausedShotSerials.has(shotId)) throw pauseUpload("unlinked_serial", pausedShotSerials.get(shotId));
+    if (!isReservedImportId(shotId) && pausedShotSerials.has(shotId)) throw pauseUpload("unlinked_serial", pausedShotSerials.get(shotId));
+    if (isReservedImportId(shotId) && !isValidImportId(shotId)) {
+      throw skipped(`malformed de1app import id ${shotId}`, replace);
+    }
+    if (isReservedImportId(shotId) && !importHistoryReady()) {
+      throw skipped("import upload history is still restoring", false);
+    }
     if (!replace && remotelyPostedShotIds.has(shotId)) throw skipped(`shot ${shotId} already uploaded`, true);
     if (!replace && !manualRetry && permanentlyRejectedShotIds.has(shotId)) throw skipped(`shot ${shotId} was rejected`, true);
     const full = await fetchLocal(`/shots/${shotId}`);
@@ -364,20 +544,38 @@ function createPlugin(host) {
     if (!replace && dur < state.lengthThreshold) {
       throw skipped(`shot too short (${dur.toFixed(1)}s < ${state.lengthThreshold}s)`, true);
     }
-    const replacementMachine = replace ? (uploadedMachinesByShotId.get(full.id) || null) : undefined;
-    const payload = await withMachine(full, manualRetry, replacementMachine);
-    if (!payload) {
-      const captured = full.workflow && full.workflow.machine;
-      const hasProvenanceStatus = captured && Object.prototype.hasOwnProperty.call(captured, "provenanceStatus");
-      const terminal = replace || (!manualRetry && Boolean(captured) && (hasProvenanceStatus
-        ? captured.provenanceStatus !== "captured" || capturedMachine(full) === null
-        : Boolean(captured.serialNumber) && capturedMachine(full) === null));
-      throw skipped("no real machine serial available", terminal);
+    let payload;
+    let importContext = null;
+    if (isReservedImportId(shotId) || isReservedImportId(full.id)) {
+      if (!isValidImportId(shotId) || !isValidImportId(full.id) || full.id !== shotId) {
+        throw skipped("de1app import id mismatch", replace);
+      }
+      const identity = inspectImportIdentity(full, replace);
+      if (!identity.ok) throw skipped(identity.reason, replace);
+      if (replace && typeof full.updatedAt === "string" && full.updatedAt &&
+          uploadedRevisionsByShotId.get(full.id) === full.updatedAt) {
+        throw skipped("imported de1app shot revision already uploaded", true);
+      }
+      const snapshot = JSON.stringify(full);
+      payload = await uploadEnvelope(full, identity.machine);
+      importContext = { shotId, snapshot, automatic, epoch };
+    } else {
+      const replacementMachine = replace ? (uploadedMachinesByShotId.get(full.id) || null) : undefined;
+      payload = await withMachine(full, manualRetry, replacementMachine);
+      if (!payload) {
+        const captured = full.workflow && full.workflow.machine;
+        const hasProvenanceStatus = captured && Object.prototype.hasOwnProperty.call(captured, "provenanceStatus");
+        const terminal = replace || (!manualRetry && Boolean(captured) && (hasProvenanceStatus
+          ? captured.provenanceStatus !== "captured" || capturedMachine(full) === null
+          : Boolean(captured.serialNumber) && capturedMachine(full) === null));
+        throw skipped("no real machine serial available", terminal);
+      }
     }
     let result;
     try {
-      result = await postShot(payload, replace);
+      result = await postShot(payload, replace, importContext);
     } catch (e) {
+      if (importContext && importContext.dispatched) e.importReachedProxy = true;
       if (e.skipped && pausedSerials.has(payload.machine.serialNumber)) {
         pausedShotSerials = new Map([...pausedShotSerials, [shotId, payload.machine.serialNumber]]);
       }
@@ -391,7 +589,6 @@ function createPlugin(host) {
     recordUploadedMachine(full.id, payload.machine);
     recordUploadedRevision(full);
     await markUploaded(full.id);
-    state.lastUploadedShot = full.id;
     state.lastResult = result;
     // Build the shot's web URL from the server's stored id + the machine serial,
     // record it in the recent list, and hand it back to the app via the event.
@@ -407,7 +604,7 @@ function createPlugin(host) {
       title: (full.workflow && full.workflow.profile && full.workflow.profile.title) || null,
       ts: Date.now(),
     });
-    host.storage({ type: "write", key: "lastUploadedShot", data: full.id });
+    recordLastUploadedShot(full.id);
     host.emit("shotUploaded", { shotId: full.id, id: serverId, sn: sn || null, url: url, result: result, timestamp: Date.now() });
     return result;
   }
@@ -437,7 +634,7 @@ function createPlugin(host) {
     pendingReplacementShotIds = new Set([...pendingReplacementShotIds].filter((id) => id !== shotId));
     persistPendingReplacements();
   }
-  async function uploadAutomatically(operation) {
+  async function uploadAutomatically(operation, context = {}) {
     const { shotId, replace } = operation;
     if (replace) markReplacementPending(shotId);
     if (!replace && shotId && shotId === state.lastUploadedShot) {
@@ -445,7 +642,11 @@ function createPlugin(host) {
       return;
     }
     try {
-      const r = await uploadShot(shotId, { replace });
+      const r = await uploadShot(shotId, {
+        replace,
+        automatic: context.automatic === true,
+        epoch: context.epoch !== undefined ? context.epoch : autoUploadEpoch,
+      });
       if (replace) {
         clearReplacementPending(shotId);
         permanentlyRejectedShotIds.delete(shotId);
@@ -454,8 +655,10 @@ function createPlugin(host) {
       return null;
     } catch (e) {
       if (replace && e.skipped && e.terminal) clearReplacementPending(shotId);
-      if (e.skipped) { log(`skipped ${shotId}: ${e.message}`); }
-      else {
+      if (e.skipped) {
+        log(`skipped ${shotId}: ${e.message}`);
+        if (e.reconcile) scheduleReconcile(RECONCILE_RETRY_MS);
+      } else {
         if (e.permanent) {
           if (replace) clearReplacementPending(shotId);
           await markRejected(shotId, e);
@@ -476,9 +679,10 @@ function createPlugin(host) {
       return;
     }
     const generation = accountGeneration;
+    const autoEpoch = autoUploadEpoch;
     isUploading = true;
     try {
-      await uploadAutomatically(operation);
+      await uploadAutomatically(operation, { automatic: true, epoch: autoEpoch });
     } finally {
       isUploading = false;
       const nextOperation = takeLiveShot();
@@ -529,7 +733,8 @@ function createPlugin(host) {
       remotelyPostedShotIds.has(shot.id) ||
       uploadedMachinesByShotId.has(shot.id) ||
       uploadedRevisionsByShotId.has(shot.id) ||
-      extrasFor(shot).uploaded_to_decent
+      extrasFor(shot).uploaded_to_decent ||
+      (isReservedImportId(shot.id) && state.lastUploadedShot === shot.id)
     ));
   }
   function reconciliationReplacement(shot) {
@@ -555,6 +760,7 @@ function createPlugin(host) {
       return;
     }
     const generation = accountGeneration;
+    const autoEpoch = autoUploadEpoch;
     isReconciling = true;
     let nextDelay = RECONCILE_PERIOD_MS;
     try {
@@ -568,8 +774,9 @@ function createPlugin(host) {
         if (next.done) { pendingReplacementIterator = null; break; }
         const shotId = next.value;
         if (!pendingReplacementShotIds.has(shotId)) continue;
-        const error = await uploadAutomatically({ shotId, replace: true });
-        if (!error || !error.skipped) attempts++;
+        if (importReplacementPaused(shotId)) continue;
+        const error = await uploadAutomatically({ shotId, replace: true }, { automatic: true, epoch: autoEpoch });
+        if (!error || !error.skipped || (isReservedImportId(shotId) && error.importReachedProxy)) attempts++;
         if (error && !error.skipped && pendingReplacementShotIds.has(shotId)) throw error;
       }
       while (pages < RECONCILE_PAGE_LIMIT && attempts < RECONCILE_BATCH_SIZE && state.autoUpload && !reconciliationPausedForConsent && !authenticationPaused && !unloaded && reconciliationIsSafe()) {
@@ -583,18 +790,23 @@ function createPlugin(host) {
         for (const shot of page.items) {
           if (!state.autoUpload || reconciliationPausedForConsent || authenticationPaused || unloaded || !reconciliationIsSafe() || attempts >= RECONCILE_BATCH_SIZE) break;
           while (pendingLiveShots.length > 0 && attempts < RECONCILE_BATCH_SIZE && !reconciliationPausedForConsent && !authenticationPaused) {
-            await uploadAutomatically(takeLiveShot());
+            await uploadAutomatically(takeLiveShot(), { automatic: true, epoch: autoEpoch });
             attempts++;
           }
           if (reconciliationPausedForConsent || authenticationPaused || attempts >= RECONCILE_BATCH_SIZE) break;
           scanned++;
+          if (isReservedImportId(shot.id) &&
+              (!importSummaryEligible(shot) || importSummaryPaused(shot))) continue;
           const replace = reconciliationReplacement(shot);
           if (!replace && !reconcileCandidate(shot)) continue;
           try {
-            await uploadShot(shot.id, { replace });
+            await uploadShot(shot.id, { replace, automatic: true, epoch: autoEpoch });
             attempts++;
           } catch (e) {
-            if (e.skipped) continue;
+            if (e.skipped) {
+              if (isReservedImportId(shot.id) && e.importReachedProxy) attempts++;
+              continue;
+            }
             if (!e.permanent) throw e;
             await markRejected(shot.id, e);
             attempts++;
@@ -621,12 +833,13 @@ function createPlugin(host) {
     } finally {
       isReconciling = false;
       if (generation !== accountGeneration) setReconcileOffset(0);
+      const restarted = generation !== accountGeneration || autoEpoch !== autoUploadEpoch;
       const nextOperation = reconciliationPausedForConsent ? null : takeLiveShot();
       if (nextOperation) {
         autoUpload(nextOperation.shotId, nextOperation.replace);
-        scheduleReconcile(generation !== accountGeneration ? 0 : RECONCILE_CONTINUE_MS);
+        scheduleReconcile(restarted ? 0 : RECONCILE_CONTINUE_MS);
       } else if (nextDelay !== null) {
-        scheduleReconcile(generation !== accountGeneration ? 0 : nextDelay);
+        scheduleReconcile(restarted ? 0 : nextDelay);
       }
     }
   }
@@ -648,8 +861,26 @@ function createPlugin(host) {
     return keys.length > 0 && keys.every((key) => key === "uploaded_to_decent" || key === "decent_upload_rejected" || key === "visualizerId");
   }
   async function handleShotUpdated(shotId) {
+    if (isReservedImportId(shotId) && !isValidImportId(shotId)) {
+      clearReplacementPending(shotId);
+      return;
+    }
+    if (isReservedImportId(shotId) && !importHistoryReady()) {
+      pendingStartupImportEdits.add(shotId);
+      return;
+    }
     const shot = await fetchLocal(`/shots/${shotId}`);
     if (!shot || !shot.id) return;
+    if (isReservedImportId(shotId) || isReservedImportId(shot.id)) {
+      if (!isValidImportId(shotId) || !isValidImportId(shot.id) || shot.id !== shotId) {
+        clearReplacementPending(shotId);
+        return;
+      }
+      if (!importSummaryEligible(shot)) {
+        if (wasUploaded(shot)) clearReplacementPending(shotId);
+        return;
+      }
+    }
     const replace = wasUploaded(shot);
     if (replace) markReplacementPending(shotId);
     autoUpload(shotId, replace);
@@ -697,6 +928,12 @@ function createPlugin(host) {
     onLoad(settings) {
       unloaded = false;
       reconciliationPausedForConsent = false;
+      pendingImportHistory = new Set(IMPORT_HISTORY_KEYS);
+      pendingStartupImportEdits.clear();
+      machinesWritePending = false;
+      revisionsWritePending = false;
+      lastUploadedWritePending = false;
+      lastUploadedWriteValue = null;
       applySettings(settings);
       // Storage reads are event-based: this triggers a `storageRead` event,
       // handled in onEvent, that restores lastUploadedShot.
@@ -708,6 +945,8 @@ function createPlugin(host) {
     },
     onUnload() {
       unloaded = true;
+      autoUploadEpoch++;
+      pendingStartupImportEdits.clear();
       cancelNoticeRetry();
       pauseNotice = null;
       if (reconcileTimerId !== null) clearTimeout(reconcileTimerId);
@@ -745,9 +984,19 @@ function createPlugin(host) {
           setReconcileOffset(0);
           scheduleReconcile(0);
           break;
+        case "shotsImported":
+          // Batch receipt only wakes bounded reconciliation; persisted records
+          // are evaluated there without per-ID reads.
+          if (event.payload && event.payload.source === "de1app") scheduleReconcile(0);
+          break;
         case "shotStored": {
           const id = event.payload && event.payload.id;
-          if (id && state.autoUpload) autoUpload(id);
+          if (!id) break;
+          if (isReservedImportId(id)) {
+            if (isValidImportId(id)) scheduleReconcile(0);
+            break;
+          }
+          if (state.autoUpload) autoUpload(id);
           break;
         }
         case "shotUpdated": {
@@ -760,7 +1009,12 @@ function createPlugin(host) {
         }
         case "storageRead":
           if (event.payload && event.payload.key === "lastUploadedShot") {
-            state.lastUploadedShot = event.payload.value || null;
+            const value = event.payload.value || null;
+            if (!lastUploadedWritePending) state.lastUploadedShot = value;
+            if (isReservedImportId(value) && !uploadedMachinesByShotId.has(value)) {
+              uploadedMachinesByShotId = new Map([...uploadedMachinesByShotId, [value, null]]);
+              if (lastUploadedWritePending) machinesWritePending = true;
+            }
           }
           if (event.payload && event.payload.key === "reconcileOffset") {
             const offset = Number(event.payload.value);
@@ -774,10 +1028,19 @@ function createPlugin(host) {
             const v = event.payload.value;
             const stored = v && typeof v === "object" && !Array.isArray(v)
               ? Object.entries(v)
-                .map(([shotId, machine]) => [shotId, capturedMachine({ workflow: { machine } })])
-                .filter(([, machine]) => machine)
+                .map(([shotId, machine]) => {
+                  const valid = capturedMachine({ workflow: { machine } });
+                  if (valid) return [shotId, valid];
+                  return isReservedImportId(shotId) ? [shotId, null] : null;
+                })
+                .filter((entry) => entry)
               : [];
-            uploadedMachinesByShotId = new Map([...stored, ...uploadedMachinesByShotId]);
+            const merged = new Map(stored);
+            for (const [shotId, machine] of uploadedMachinesByShotId) {
+              if (machine === null && merged.has(shotId) && merged.get(shotId) !== null) continue;
+              merged.set(shotId, machine);
+            }
+            uploadedMachinesByShotId = merged;
           }
           if (event.payload && event.payload.key === "uploadedRevisions") {
             const v = event.payload.value;
@@ -790,6 +1053,10 @@ function createPlugin(host) {
             const ids = Array.isArray(event.payload.value) ? event.payload.value.filter((id) => typeof id === "string" && id) : [];
             pendingReplacementShotIds = new Set([...pendingReplacementShotIds, ...ids]);
             if (pendingReplacementShotIds.size > 0) scheduleReconcile(0);
+          }
+          if (event.payload && pendingImportHistory.has(event.payload.key)) {
+            pendingImportHistory.delete(event.payload.key);
+            if (pendingImportHistory.size === 0) finishImportHistoryRestore();
           }
           break;
         case "stateUpdate": {
@@ -804,6 +1071,7 @@ function createPlugin(host) {
           const wasEnabled = state.autoUpload;
           applySettings(event.payload);
           if (!state.autoUpload) {
+            autoUploadEpoch++;
             if (reconcileTimerId !== null) clearTimeout(reconcileTimerId);
             reconcileTimerId = null;
             pendingLiveShots = [];
